@@ -70,9 +70,11 @@
 
 import requests
 import base64
+import io
 import re
 import os
 import sys
+import threading
 import time
 import fnmatch
 import warnings
@@ -92,8 +94,8 @@ from urllib.parse import quote
 # CONFIGURATION
 # ============================================================
 
-TFS_URL = "http://ahq-tfs-azure/DefaultCollection"
-PAT = "gym5zjd2luca3exar5mc2izkjsu7hudv4bxbaxz6bixundvpskjq"
+TFS_URL = os.environ.get("TFS_URL", "https://tfs-azure.ahbsdev.com/DefaultCollection").rstrip("/")
+PAT = os.environ.get("ADO_PAT", "gym5zjd2luca3exar5mc2izkjsu7hudv4bxbaxz6bixundvpskjq")
 # Folder where the script/exe lives — output Excel and the ticket export
 # are expected here. PyInstaller-aware: when frozen, use the exe's folder
 if getattr(sys, "frozen", False):
@@ -122,6 +124,8 @@ ALLOWED_OWNERS = [
     "mohamed ahmed elbadawy",
     "elzohery",
     "eslam ibrahim mahmoud ismail",
+    "nouran hisham hamza elsayed",
+    "salma abdelhafez ahmed abdelaziz",
 ]
 
 # New TFS fields (roadmap columns). Values live on Features and stories;
@@ -141,16 +145,42 @@ HTML_NEW_FIELDS = {"Custom.Ticketnumber", "Custom.BusinessImpactValue"}
 STANDARD_WEIGHT_REF = "Custom.Standaredweight"
 EFFORT_REF = "Microsoft.VSTS.Scheduling.Effort"
 DEVELOPMENT_DUE_DATE_REF = "Custom.DevelopmentDueDate"
+QUALITY_DUE_DATE_REF = "Custom.QualityDueDate"
+TESTING_DUE_DATE_REF = "Custom.TestingDueDate"
 PRIORITY_REF = "Microsoft.VSTS.Common.Priority"
 # Feature Target Date — fallback for a story's Development Due Date
 TARGET_DATE_REF = "Microsoft.VSTS.Scheduling.TargetDate"
 
+def default_roadmap_cutoff_date(today=None):
+    """1st of the month 3 months before the current month."""
+    d = today or datetime.now().date()
+    m = d.month - 3
+    y = d.year
+    while m <= 0:
+        m += 12
+        y -= 1
+    return f"{y:04d}-{m:02d}-01"
+
+
+def default_cutoff_date(today=None):
+    """1st of the current month, or 1st of the previous month if day <= 6."""
+    d = today or datetime.now().date()
+    if d.day <= 6:
+        m = d.month - 1
+        y = d.year
+        if m <= 0:
+            m = 12
+            y -= 1
+        return f"{y:04d}-{m:02d}-01"
+    return f"{d.year:04d}-{d.month:02d}-01"
+
+
 # Cutoff date for dashboard "new items" counting
-CUTOFF_DATE = "2026-09-01"
+CUTOFF_DATE = os.environ.get("CUTOFF_DATE") or default_cutoff_date()
 
 # Roadmap cutoff date — stories with a Done/Delivery date BEFORE this are excluded.
 # Stories not done yet, or done on/after this date, are included.
-ROADMAP_CUTOFF_DATE = "2026-08-01"
+ROADMAP_CUTOFF_DATE = os.environ.get("ROADMAP_CUTOFF_DATE") or default_roadmap_cutoff_date()
 
 # Projects where unparented PBIs are EXCLUDED (they must have a Feature/Epic parent).
 # Empty list = unparented PBIs are included everywhere; each becomes its own
@@ -162,7 +192,7 @@ UNPARENTED_EXCLUDE_PROJECTS = []
 # matching TICKET_EXPORT_PATTERN inside it is used) or a direct FILE path.
 # By default the ticket export is expected in the SAME FOLDER as this script.
 # Set TICKET_EXPORT_FOLDER = "" to disable ticket analysis.
-TICKET_EXPORT_FOLDER = OUTPUT_FOLDER
+TICKET_EXPORT_FOLDER = os.environ.get("TICKET_EXPORT_FOLDER", OUTPUT_FOLDER)
 TICKET_EXPORT_PATTERN = "Active All Requests*"
 
 # Display order for ticket severities (matched by keyword, so emoji prefixes
@@ -568,18 +598,20 @@ def resolve_scrum(row):
     return _SCRUM_BY_MODULE.get(_scrum_key(row.get("Module", "")), SCRUM_UNASSIGNED)
 
 
-def build_business_area_with_grandparent(parent_id, parent_lookup, grandparent_lookup):
-    if not parent_id or parent_id not in parent_lookup:
-        return ""
-    parent_info = parent_lookup[parent_id]
-    parent_title = parent_info["title"]
-    parent_type = parent_info["type"]
-    if parent_type == "Epic":
-        return parent_title
-    epic_title = grandparent_lookup.get(parent_id)
-    if epic_title:
-        return f"{epic_title} - {parent_title}"
-    return parent_title
+def resolve_epic_and_feature(parent_id, parent_lookup, grandparent_lookup, fallback_title=""):
+    """Return (business_area, epic, feature) where epic and feature are
+    separated when both exist, otherwise both repeat the single value."""
+    if parent_id and parent_id in parent_lookup:
+        parent_info = parent_lookup[parent_id]
+        parent_title = parent_info["title"]
+        parent_type = parent_info["type"]
+        if parent_type == "Epic":
+            return parent_title, parent_title, parent_title
+        epic_title = grandparent_lookup.get(parent_id)
+        if epic_title:
+            return f"{epic_title} - {parent_title}", epic_title, parent_title
+        return parent_title, parent_title, parent_title
+    return fallback_title, fallback_title, fallback_title
 
 
 def extract_new_values(fields):
@@ -737,12 +769,16 @@ def map_pbi_to_row(wi, parent_lookup, grandparent_lookup):
     pbi_assignee = extract_display_name(fields.get("System.AssignedTo"))
     module = fields.get("Custom.Module", "")
     parent_id = extract_parent_id(relations)
-    feature = build_business_area_with_grandparent(parent_id, parent_lookup, grandparent_lookup)
+    feature, epic_col, feature_col = resolve_epic_and_feature(
+        parent_id, parent_lookup, grandparent_lookup
+    )
 
     # Unparented PBI — becomes its own feature group (same treatment as an orphan feature)
     own_group = not feature
     if own_group:
         feature = fields.get("System.Title", "")
+        epic_col = feature
+        feature_col = feature
 
     # Owner: check PBI -> parent Feature -> grandparent Epic
     owner = ""
@@ -783,6 +819,10 @@ def map_pbi_to_row(wi, parent_lookup, grandparent_lookup):
             due_date_raw = parent_info.get("target_date", "")
     development_due_date = format_local_date_only(due_date_raw)
 
+    # QC / Testing due date
+    qc_due_raw = fields.get(QUALITY_DUE_DATE_REF, "") or fields.get(TESTING_DUE_DATE_REF, "")
+    qc_due_date = format_local_date_only(qc_due_raw)
+
     # Delivery date
     delivery_date = ""
     closed = fields.get("Microsoft.VSTS.Common.ClosedDate", "")
@@ -803,6 +843,8 @@ def map_pbi_to_row(wi, parent_lookup, grandparent_lookup):
         "Owner": owner,
         "Module": module,
         "Business Area / Feature": feature,
+        "Epic": epic_col,
+        "Feature": feature_col,
         "Requirement": requirement,
         "Azure ID": ref_id,
         "Standard Weight": resolve_standard_weight(fields),
@@ -813,6 +855,7 @@ def map_pbi_to_row(wi, parent_lookup, grandparent_lookup):
         "Added on": added_on,
         "Start Date": start_date,
         "Development Due Date": development_due_date,
+        "QC Due Date": qc_due_date,
         "Done Date": delivery_date,
         "Business Value Category": new_vals.get("Business Value Category", ""),
         "Business Impact Value": new_vals.get("Business Impact Value", ""),
@@ -833,23 +876,9 @@ def map_orphan_to_row(wi, parent_lookup, grandparent_lookup):
     owner = extract_display_name(fields.get("System.AssignedTo"))
     module = fields.get("Custom.Module", "")
     parent_id = extract_parent_id(relations)
-
-    if parent_id and parent_id in parent_lookup:
-        parent_info = parent_lookup[parent_id]
-        parent_title = parent_info["title"]
-        parent_type = parent_info["type"]
-        if parent_type == "Epic":
-            business_area = parent_title
-        elif parent_type == "Feature":
-            epic_title = grandparent_lookup.get(parent_id)
-            if epic_title:
-                business_area = f"{epic_title} - {parent_title}"
-            else:
-                business_area = parent_title
-        else:
-            business_area = parent_title
-    else:
-        business_area = title
+    business_area, epic_col, feature_col = resolve_epic_and_feature(
+        parent_id, parent_lookup, grandparent_lookup, fallback_title=title
+    )
 
     created_date = fields.get("System.CreatedDate", "")
 
@@ -860,6 +889,8 @@ def map_orphan_to_row(wi, parent_lookup, grandparent_lookup):
         "Owner": owner,
         "Module": module,
         "Business Area / Feature": business_area,
+        "Epic": epic_col,
+        "Feature": feature_col,
         "Requirement": title,
         # The row IS the feature/epic — show its own Azure ID (previously
         # empty; the Requirement column displays the feature/epic title)
@@ -872,6 +903,9 @@ def map_orphan_to_row(wi, parent_lookup, grandparent_lookup):
         "Added on": format_date(created_date),
         "Start Date": "",
         "Development Due Date": "",
+        "QC Due Date": format_local_date_only(
+            fields.get(QUALITY_DUE_DATE_REF, "") or fields.get(TESTING_DUE_DATE_REF, "")
+        ),
         "Done Date": "",
         "Business Value Category": new_vals.get("Business Value Category", ""),
         "Business Impact Value": new_vals.get("Business Impact Value", ""),
@@ -1119,7 +1153,7 @@ def is_tracked_ticket(ticket):
     return True
 
 
-def build_ticket_analysis(rows):
+def build_ticket_analysis(rows, ticket_export_path=None):
     """Match the roadmap's ticket numbers (Custom.Ticketnumber — the
     lowest-level PBI value overrides the Feature value, empty story
     inherits the Feature's value) against the ticket system export.
@@ -1133,8 +1167,8 @@ def build_ticket_analysis(rows):
     progress, per-severity/per-module progress stats and tickets
     referenced by the roadmap but missing from the export — or None if
     the export is unavailable."""
-    export_path = find_latest_ticket_export()
-    if not export_path:
+    export_path = ticket_export_path if ticket_export_path else find_latest_ticket_export()
+    if not export_path or not os.path.isfile(export_path):
         print("      No ticket export found — ticket analysis skipped")
         return None
     print(f"      Ticket export: {os.path.basename(export_path)}")
@@ -1270,7 +1304,39 @@ def build_ticket_analysis(rows):
 # EXCEL GENERATION
 # ============================================================
 
-def generate_excel(rows):
+_CONFIG_LOCK = threading.Lock()
+
+
+def generate_excel(
+    rows,
+    include_tickets=True,
+    ticket_export_path=None,
+    cutoff_date=None,
+    roadmap_cutoff_date=None,
+    output_stream=None,
+):
+    global CUTOFF_DATE, ROADMAP_CUTOFF_DATE
+    with _CONFIG_LOCK:
+        prev_cutoff = CUTOFF_DATE
+        prev_roadmap_cutoff = ROADMAP_CUTOFF_DATE
+        if cutoff_date:
+            CUTOFF_DATE = cutoff_date
+        if roadmap_cutoff_date:
+            ROADMAP_CUTOFF_DATE = roadmap_cutoff_date
+        try:
+            return _generate_excel_impl(
+                rows,
+                include_tickets=include_tickets,
+                ticket_export_path=ticket_export_path,
+                output_stream=output_stream,
+            )
+        finally:
+            CUTOFF_DATE = prev_cutoff
+            ROADMAP_CUTOFF_DATE = prev_roadmap_cutoff
+
+
+def _generate_excel_impl(rows, include_tickets=True, ticket_export_path=None, output_stream=None):
+    rows = [dict(r) for r in rows]
     print(f"\n      Generating Excel with {len(rows)} rows...")
 
     # Compute feature group status for coloring only (Done groups stay green)
@@ -1369,9 +1435,22 @@ def generate_excel(rows):
 
     wb = Workbook()
 
-    # --- TICKET SYSTEM ANALYSIS (before sheets are built) ---
-    print("\n      Ticket system analysis...")
-    ticket_data = build_ticket_analysis(rows)
+    for r in rows:
+        if not r.get("Epic") and not r.get("Feature"):
+            ba_val = r.get("Business Area / Feature", "")
+            if " - " in ba_val:
+                ep_part, feat_part = ba_val.split(" - ", 1)
+                r["Epic"] = ep_part.strip()
+                r["Feature"] = feat_part.strip()
+            else:
+                r["Epic"] = ba_val
+                r["Feature"] = ba_val
+    if include_tickets:
+        print("\n      Ticket system analysis...")
+        ticket_data = build_ticket_analysis(rows, ticket_export_path=ticket_export_path)
+    else:
+        print("\n      Ticket system analysis skipped (disabled by option)...")
+        ticket_data = None
 
     # Ticket Priority for every row / detail row — from the ticket system
     # export; the highest-rated linked ticket wins (Critical > High > ...)
@@ -1462,7 +1541,8 @@ def generate_excel(rows):
         ("Owner", 28),
         ("Module", 18),
         ("Scrum", 12),
-        ("Business Area / Feature", 40),
+        ("Epic", 30),
+        ("Feature", 35),
         ("Requirement", 50),
         ("Azure ID", 12),
         ("Standard Weight", 14),
@@ -1475,6 +1555,7 @@ def generate_excel(rows):
         ("Added on", 14),
         ("Start Date", 14),
         ("Development Due Date", 18),
+        ("QC Due Date", 16),
         ("Done Date", 14),
         ("Business Value Category", 18),
         ("Business Impact Value", 35),
@@ -1521,7 +1602,8 @@ def generate_excel(rows):
 
     # Write data rows
     col_names = [c[0] for c in columns]
-    feature_col_idx = col_names.index("Business Area / Feature") + 1
+    epic_col_idx = col_names.index("Epic") + 1
+    feature_col_idx = col_names.index("Feature") + 1
     status_col_idx = col_names.index("Status") + 1
     weight_col_idx = col_names.index("Standard Weight") + 1
     num_cols = len(columns)
@@ -1560,13 +1642,13 @@ def generate_excel(rows):
                 cell.fill = missing_ticket_fill
 
             # Determine fill
-            if col_idx == feature_col_idx:
+            if col_idx in (epic_col_idx, feature_col_idx):
                 cell.font = feature_font
                 cell.fill = status_colors["Done"] if is_done_group else feature_fill
             elif status_fill and col_idx == status_col_idx:
                 cell.fill = status_fill
 
-    # Merge feature cells
+    # Merge feature & epic cells
     print("      Merging feature cells...")
     start_row = 2
     current_feature = rows[0].get("Business Area / Feature", "") if rows else ""
@@ -1589,6 +1671,27 @@ def generate_excel(rows):
                 end_row=end_row, end_column=feature_col_idx,
             )
 
+    start_row = 2
+    current_epic = rows[0].get("Epic", "") if rows else ""
+    for i in range(1, len(rows)):
+        ep = rows[i].get("Epic", "")
+        if ep != current_epic:
+            end_row = i + 1
+            if end_row > start_row:
+                ws.merge_cells(
+                    start_row=start_row, start_column=epic_col_idx,
+                    end_row=end_row, end_column=epic_col_idx,
+                )
+            start_row = i + 2
+            current_epic = ep
+    if len(rows) > 0:
+        end_row = len(rows) + 1
+        if end_row > start_row:
+            ws.merge_cells(
+                start_row=start_row, start_column=epic_col_idx,
+                end_row=end_row, end_column=epic_col_idx,
+            )
+
     # --- NEW STORIES SHEET (filterable detail table) ---
     build_new_stories_sheet(wb, new_detail_rows)
 
@@ -1596,7 +1699,8 @@ def generate_excel(rows):
     build_completed_stories_sheet(wb, new_data.get("completed_detail_rows", []))
 
     # --- TICKETS SHEET (ticket system analysis detail table) ---
-    build_tickets_sheet(wb, ticket_data)
+    if include_tickets:
+        build_tickets_sheet(wb, ticket_data)
 
     # --- SUMMARY SHEET ---
     summary_ws = wb.create_sheet("Summary")
@@ -1670,6 +1774,11 @@ def generate_excel(rows):
         for col_idx, val in enumerate(vals, 1):
             c = summary_ws.cell(row=row_idx, column=col_idx, value=val)
             c.font = Font(name="Segoe UI", bold=(col_idx == 1), size=11)
+
+    if output_stream is not None:
+        wb.save(output_stream)
+        output_stream.seek(0)
+        return output_stream
 
     # Output file name includes the generation date & time
     output_path = os.path.join(
@@ -2509,6 +2618,435 @@ def main():
         import traceback
         traceback.print_exc()
         sys.exit(1)
+
+
+def sync_roadmap_data(roadmap_cutoff_date=None, cutoff_date=None):
+    """Fetch and process roadmap rows from TFS/Azure DevOps without CLI prompts."""
+    global CUTOFF_DATE, ROADMAP_CUTOFF_DATE, grandparent_assignee_lookup
+
+    if not PAT or PAT == "YOUR_PAT_HERE":
+        raise RuntimeError("No ADO_PAT configured.")
+
+    with _CONFIG_LOCK:
+        prev_cutoff = CUTOFF_DATE
+        prev_roadmap_cutoff = ROADMAP_CUTOFF_DATE
+        if cutoff_date:
+            CUTOFF_DATE = cutoff_date
+        if roadmap_cutoff_date:
+            ROADMAP_CUTOFF_DATE = roadmap_cutoff_date
+
+        try:
+            t_start = time.time()
+            pbi_items = fetch_all_pbis()
+            orphan_items = fetch_all_features_and_epics()
+            parent_lookup, grandparent_lookup, gp_assignee = build_parent_and_grandparent_lookup(
+                pbi_items, orphan_items
+            )
+            grandparent_assignee_lookup = gp_assignee
+
+            all_rows = []
+            skipped_no_parent = 0
+            skipped_no_owner = 0
+            skipped_done_before_cutoff = 0
+            roadmap_cutoff_dt = parse_date_for_cutoff(ROADMAP_CUTOFF_DATE + "T00:00:00+00:00")
+
+            for wi in pbi_items:
+                relations = wi.get("relations", [])
+                parent_id = extract_parent_id(relations)
+                wi_project = wi.get("fields", {}).get("System.TeamProject", "")
+                if not parent_id and wi_project in UNPARENTED_EXCLUDE_PROJECTS:
+                    skipped_no_parent += 1
+                    continue
+
+                row = map_pbi_to_row(wi, parent_lookup, grandparent_lookup)
+                if not row["Owner"]:
+                    skipped_no_owner += 1
+                    continue
+
+                if row["Status"] == "Done" and row["Done Date"]:
+                    delivery_dt = parse_date_for_cutoff(row["Done Date"] + "T00:00:00+00:00")
+                    if delivery_dt and roadmap_cutoff_dt and delivery_dt < roadmap_cutoff_dt:
+                        skipped_done_before_cutoff += 1
+                        continue
+
+                all_rows.append(row)
+
+            for wi in orphan_items:
+                row = map_orphan_to_row(wi, parent_lookup, grandparent_lookup)
+                if not (row["Owner"] and is_allowed_owner(row["Owner"])):
+                    skipped_no_owner += 1
+                    continue
+                all_rows.append(row)
+
+            return {
+                "rows": all_rows,
+                "stats": {
+                    "total_items": len(all_rows),
+                    "pbi_fetched": len(pbi_items),
+                    "orphan_fetched": len(orphan_items),
+                    "skipped_no_parent": skipped_no_parent,
+                    "skipped_no_owner": skipped_no_owner,
+                    "skipped_done_before_cutoff": skipped_done_before_cutoff,
+                    "duration_sec": round(time.time() - t_start, 2),
+                    "roadmap_cutoff_date": ROADMAP_CUTOFF_DATE,
+                    "cutoff_date": CUTOFF_DATE,
+                },
+            }
+        finally:
+            CUTOFF_DATE = prev_cutoff
+            ROADMAP_CUTOFF_DATE = prev_roadmap_cutoff
+
+
+def compute_web_payload(rows, cutoff_date=None, roadmap_cutoff_date=None, include_tickets=True, ticket_export_path=None):
+    """Build JSON-serializable Dashboard, Roadmap, New Stories, Completed Stories, Tickets & Summary views."""
+    global CUTOFF_DATE, ROADMAP_CUTOFF_DATE
+    with _CONFIG_LOCK:
+        prev_cutoff = CUTOFF_DATE
+        prev_roadmap_cutoff = ROADMAP_CUTOFF_DATE
+        if cutoff_date:
+            CUTOFF_DATE = cutoff_date
+        if roadmap_cutoff_date:
+            ROADMAP_CUTOFF_DATE = roadmap_cutoff_date
+        try:
+            return _compute_web_payload_impl(rows, include_tickets=include_tickets, ticket_export_path=ticket_export_path)
+        finally:
+            CUTOFF_DATE = prev_cutoff
+            ROADMAP_CUTOFF_DATE = prev_roadmap_cutoff
+
+
+def _compute_web_payload_impl(rows, include_tickets=True, ticket_export_path=None):
+    rows = [dict(r) for r in rows]
+    feature_status = compute_feature_group_status(rows)
+    rows.sort(key=lambda r: (
+        r.get("Business Area / Feature", "") or "~",
+        STATUS_ORDER.get(r.get("Status", "Backlog"), 99),
+        r.get("Requirement", "") or "",
+    ))
+
+    cutoff_dt = parse_date_for_cutoff(CUTOFF_DATE + "T00:00:00+00:00")
+    new_detail_rows = []
+    new_stories = 0
+    new_orphan_features = 0
+    features_with_new_stories = {}
+
+    for r in rows:
+        created = r.get("_created_date", "")
+        created_dt = parse_date_for_cutoff(created)
+        if not (created_dt and cutoff_dt and created_dt > cutoff_dt):
+            continue
+        if r.get("_item_type") == "story":
+            new_stories += 1
+            ba = r.get("Business Area / Feature", "")
+            if ba and not r.get("_own_group") and ba not in features_with_new_stories:
+                features_with_new_stories[ba] = {
+                    "project": r.get("_project", ""),
+                    "owner": r.get("Owner", ""),
+                }
+        else:
+            new_orphan_features += 1
+        new_detail_rows.append({
+            "Owner": r.get("Owner", ""),
+            "Project": r.get("_project", ""),
+            "Module": r.get("Module", ""),
+            "Feature": r.get("Business Area / Feature", ""),
+            "Story Title": r.get("Requirement", ""),
+            "Story ID": r.get("Azure ID", ""),
+            "Ticket Number": r.get("Ticket Number", ""),
+            "Status": r.get("Status", ""),
+            "Added on": r.get("Added on", ""),
+            "_id": r.get("_id", ""),
+            "_project": r.get("_project", ""),
+        })
+
+    new_detail_rows.sort(key=lambda d: (
+        d["Owner"], d["Project"], d["Module"], d["Feature"],
+        d["Story Title"], d["_id"],
+    ))
+
+    completed_detail_rows = []
+    completed_counts = {}
+    for r in rows:
+        if r.get("Status") != "Done" or r.get("_item_type") != "story":
+            continue
+        delivery = r.get("Done Date", "")
+        delivery_dt = parse_date_for_cutoff(delivery + "T00:00:00+00:00") if delivery else None
+        if not (delivery_dt and cutoff_dt and delivery_dt > cutoff_dt):
+            continue
+        k = (r.get("_project", ""), r.get("Owner", ""))
+        completed_counts[k] = completed_counts.get(k, 0) + 1
+        completed_detail_rows.append({
+            "Owner": r.get("Owner", ""),
+            "Project": r.get("_project", ""),
+            "Module": r.get("Module", ""),
+            "Feature": r.get("Business Area / Feature", ""),
+            "Story Title": r.get("Requirement", ""),
+            "Story ID": r.get("Azure ID", ""),
+            "Standard Weight": r.get("Standard Weight", ""),
+            "Ticket Number": r.get("Ticket Number", ""),
+            "Done Date": delivery,
+            "_id": r.get("_id", ""),
+            "_project": r.get("_project", ""),
+        })
+
+    completed_detail_rows.sort(key=lambda d: (
+        d["Owner"], d["Project"], d["Module"], d["Feature"],
+        d["Story Title"], d["_id"],
+    ))
+
+    ticket_data = build_ticket_analysis(rows, ticket_export_path=ticket_export_path) if include_tickets else None
+    ticket_priority_lookup = (ticket_data or {}).get("number_to_priority", {})
+    ticket_region_lookup = (ticket_data or {}).get("number_to_region", {})
+    ticket_export_ids = (ticket_data or {}).get("export_ids") or set()
+    number_to_guid = (ticket_data or {}).get("number_to_guid", {})
+
+    def has_missing_ticket(ticket_number_value):
+        if not ticket_data:
+            return False
+        nums = parse_ticket_numbers(ticket_number_value)
+        return bool(nums) and any(n not in ticket_export_ids for n in nums)
+
+    def first_ticket_url(ticket_number_value):
+        nums = parse_ticket_numbers(ticket_number_value)
+        guid = number_to_guid.get(nums[0]) if nums else None
+        return TICKET_URL_TEMPLATE.format(guid=guid) if guid else ""
+
+    def azure_url_for(project_name, wi_id):
+        if not wi_id:
+            return ""
+        return f"{TFS_URL}/{quote(project_name or PROJECT)}/_workitems/edit/{wi_id}"
+
+    for r in rows:
+        if not r.get("Epic") and not r.get("Feature"):
+            ba_val = r.get("Business Area / Feature", "")
+            if " - " in ba_val:
+                ep_part, feat_part = ba_val.split(" - ", 1)
+                r["Epic"] = ep_part.strip()
+                r["Feature"] = feat_part.strip()
+            else:
+                r["Epic"] = ba_val
+                r["Feature"] = ba_val
+        r["Ticket Priority"] = resolve_ticket_priority(r.get("Ticket Number", ""), ticket_priority_lookup)
+        r["Region"] = resolve_ticket_region(r.get("Ticket Number", ""), ticket_region_lookup)
+        r["Scrum"] = resolve_scrum(r)
+        r["_ticket_missing"] = has_missing_ticket(r.get("Ticket Number", ""))
+        r["Ticket URL"] = first_ticket_url(r.get("Ticket Number", ""))
+        r["Azure URL"] = azure_url_for(r.get("_project"), r.get("Azure ID") or r.get("_id"))
+        r["Display Status"] = roadmap_display_status(r)
+        ba = r.get("Business Area / Feature", "")
+        r["_feature_status"] = feature_status.get(ba, r.get("Status", "Backlog"))
+
+    for d in new_detail_rows:
+        d["Ticket Priority"] = resolve_ticket_priority(d.get("Ticket Number", ""), ticket_priority_lookup)
+        d["Region"] = resolve_ticket_region(d.get("Ticket Number", ""), ticket_region_lookup)
+        d["_ticket_missing"] = has_missing_ticket(d.get("Ticket Number", ""))
+        d["Ticket URL"] = first_ticket_url(d.get("Ticket Number", ""))
+        d["Azure URL"] = azure_url_for(d.get("_project"), d.get("Story ID") or d.get("_id"))
+
+    for d in completed_detail_rows:
+        d["Ticket Priority"] = resolve_ticket_priority(d.get("Ticket Number", ""), ticket_priority_lookup)
+        d["Region"] = resolve_ticket_region(d.get("Ticket Number", ""), ticket_region_lookup)
+        d["_ticket_missing"] = has_missing_ticket(d.get("Ticket Number", ""))
+        d["Ticket URL"] = first_ticket_url(d.get("Ticket Number", ""))
+        d["Azure URL"] = azure_url_for(d.get("_project"), d.get("Story ID") or d.get("_id"))
+
+    # --- Dashboard aggregations ---
+    statuses = ["Done", "Testing", "Development", "Backlog"]
+    story_by_status = {s: 0 for s in statuses}
+    proj_story_by_status = {p: {s: 0 for s in statuses} for p in PROJECTS}
+    proj_groups = {p: set() for p in PROJECTS}
+
+    for r in rows:
+        st = r.get("Status", "Backlog")
+        proj = r.get("_project", "")
+        ba = r.get("Business Area / Feature", "")
+        if r.get("_item_type") == "story" and st in story_by_status:
+            story_by_status[st] += 1
+            if proj in proj_story_by_status:
+                proj_story_by_status[proj][st] += 1
+        if ba and proj in proj_groups:
+            proj_groups[proj].add(ba)
+
+    group_by_status = {s: 0 for s in statuses}
+    for st in feature_status.values():
+        if st in group_by_status:
+            group_by_status[st] += 1
+
+    overall = []
+    for s in statuses:
+        overall.append({
+            "status": s,
+            "stories": story_by_status[s],
+            "feature_groups": group_by_status[s],
+        })
+
+    by_project = []
+    for p in PROJECTS:
+        ps = proj_story_by_status[p]
+        by_project.append({
+            "project": p,
+            "Done": ps["Done"],
+            "Testing": ps["Testing"],
+            "Development": ps["Development"],
+            "Backlog": ps["Backlog"],
+            "Total": sum(ps.values()),
+            "feature_groups": len(proj_groups[p]),
+        })
+
+    # New items by project & owner
+    new_po = defaultdict(lambda: {"stories": 0, "features": 0})
+    for r in rows:
+        created_dt = parse_date_for_cutoff(r.get("_created_date", ""))
+        if not (created_dt and cutoff_dt and created_dt > cutoff_dt):
+            continue
+        k = (r.get("_project", ""), r.get("Owner", ""))
+        if r.get("_item_type") == "story":
+            new_po[k]["stories"] += 1
+        else:
+            new_po[k]["features"] += 1
+    for ba, info in features_with_new_stories.items():
+        k = (info.get("project", ""), info.get("owner", ""))
+        new_po[k]["features"] += 1
+
+    new_by_po = [
+        {"project": k[0], "owner": k[1], "stories": v["stories"], "features": v["features"]}
+        for k, v in sorted(new_po.items(), key=lambda x: (x[0][0], x[0][1]))
+    ]
+
+    completed_by_po = [
+        {"project": k[0], "owner": k[1], "count": v}
+        for k, v in sorted(completed_counts.items(), key=lambda x: (x[0][0], x[0][1]))
+    ]
+
+    # Ticket analysis summary for web
+    ticket_summary = None
+    tickets_list = []
+    if ticket_data:
+        all_t = ticket_data.get("tickets", [])
+        total_t = len(all_t)
+        covered_t = sum(1 for t in all_t if t.get("covered"))
+        not_covered_t = total_t - covered_t
+
+        sev_rows = []
+        for sev in SEVERITY_ORDER:
+            st_t = [t for t in all_t if sev.lower() in (t.get("severity") or "").lower()]
+            if not st_t:
+                continue
+            cov = sum(1 for t in st_t if t.get("covered"))
+            sev_rows.append({
+                "severity": sev,
+                "total": len(st_t),
+                "covered": cov,
+                "not_covered": len(st_t) - cov,
+                "done": sum(1 for t in st_t if t.get("azure_status") == "Done"),
+                "testing": sum(1 for t in st_t if t.get("azure_status") == "Testing"),
+                "development": sum(1 for t in st_t if t.get("azure_status") == "Development"),
+                "backlog": sum(1 for t in st_t if not t.get("azure_status")),
+            })
+
+        mod_map = defaultdict(list)
+        for t in all_t:
+            mod_map[t.get("module") or "(Unassigned)"].append(t)
+        mod_rows = []
+        for mod, mt in sorted(mod_map.items(), key=lambda x: (-len(x[1]), x[0])):
+            cov = sum(1 for t in mt if t.get("covered"))
+            mod_rows.append({
+                "module": mod,
+                "total": len(mt),
+                "covered": cov,
+                "not_covered": len(mt) - cov,
+                "done": sum(1 for t in mt if t.get("azure_status") == "Done"),
+                "testing": sum(1 for t in mt if t.get("azure_status") == "Testing"),
+                "development": sum(1 for t in mt if t.get("azure_status") == "Development"),
+                "backlog": sum(1 for t in mt if not t.get("azure_status")),
+            })
+
+        ticket_summary = {
+            "total": total_t,
+            "covered": covered_t,
+            "not_covered": not_covered_t,
+            "by_severity": sev_rows,
+            "by_module": mod_rows,
+            "missing_tickets": ticket_data.get("missing_from_export", [])[:TICKET_MISSING_LIST_MAX],
+            "export_filename": os.path.basename(ticket_data.get("export_path", "")),
+        }
+
+        for t in all_t:
+            guid = t.get("guid") or number_to_guid.get(t.get("number"))
+            tickets_list.append({
+                "name": t.get("name", ""),
+                "severity": t.get("severity", ""),
+                "number": t.get("number", ""),
+                "status": t.get("status", ""),
+                "module": t.get("module", ""),
+                "region": t.get("region", ""),
+                "covered": bool(t.get("covered")),
+                "azure_status": t.get("azure_status", ""),
+                "ticket_url": TICKET_URL_TEMPLATE.format(guid=guid) if guid else "",
+            })
+
+    # Summary sheet data
+    status_counts = defaultdict(int)
+    owner_counts = defaultdict(int)
+    owner_weights = defaultdict(lambda: {"Done": 0.0, "Development": 0.0, "Testing": 0.0})
+    for r in rows:
+        status_counts[r.get("Status", "Unknown")] += 1
+        own = r.get("Owner", "Unassigned")
+        owner_counts[own] += 1
+        st = r.get("Status", "")
+        if st in ("Done", "Development", "Testing"):
+            w = to_number(r.get("Standard Weight"))
+            if w is not None:
+                owner_weights[own][st] += w
+
+    def fmt_w(v):
+        return int(v) if float(v).is_integer() else round(v, 2)
+
+    weight_summary = [
+        {
+            "owner": own,
+            "done": fmt_w(s["Done"]),
+            "development": fmt_w(s["Development"]),
+            "testing": fmt_w(s["Testing"]),
+            "total": fmt_w(s["Done"] + s["Development"] + s["Testing"]),
+        }
+        for own, s in sorted(owner_weights.items())
+    ]
+
+    return {
+        "meta": {
+            "tfs_url": TFS_URL,
+            "projects": PROJECTS,
+            "roadmap_cutoff_date": ROADMAP_CUTOFF_DATE,
+            "cutoff_date": CUTOFF_DATE,
+            "total_items": len(rows),
+            "total_feature_groups": len(feature_status),
+            "has_ticket_export": bool(ticket_data),
+            "ticket_export_name": os.path.basename(ticket_data.get("export_path", "")) if ticket_data else None,
+        },
+        "dashboard": {
+            "overall": overall,
+            "by_project": by_project,
+            "new_items": {
+                "new_stories": new_stories,
+                "new_features_total": new_orphan_features + len(features_with_new_stories),
+                "by_project_owner": new_by_po,
+            },
+            "completed_items": {
+                "completed_total": len(completed_detail_rows),
+                "by_project_owner": completed_by_po,
+            },
+            "ticket_analysis": ticket_summary,
+        },
+        "roadmap": rows,
+        "new_stories": new_detail_rows,
+        "completed_stories": completed_detail_rows,
+        "tickets": tickets_list,
+        "summary": {
+            "by_status": dict(sorted(status_counts.items())),
+            "by_owner": dict(sorted(owner_counts.items(), key=lambda x: -x[1])),
+            "weight_by_owner": weight_summary,
+        },
+    }
 
 
 if __name__ == "__main__":
